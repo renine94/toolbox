@@ -1,6 +1,7 @@
 import { NextRequest, NextResponse } from "next/server";
 import type { MetaTags, FetchMetaResponse } from "@/features/tools/meta-tag-previewer/model/types";
 import { DEFAULT_META_TAGS } from "@/features/tools/meta-tag-previewer/model/types";
+import { BlockedUrlError, safeFetch } from "./safe-fetch";
 
 // 타임아웃 설정 (5초)
 const FETCH_TIMEOUT = 5000;
@@ -165,28 +166,29 @@ export async function POST(request: NextRequest) {
     const timeoutId = setTimeout(() => controller.abort(), FETCH_TIMEOUT);
 
     try {
-      const response = await fetch(validUrl.toString(), {
-        signal: controller.signal,
-        headers: {
+      const response = await safeFetch(
+        validUrl,
+        {
           "User-Agent":
             "Mozilla/5.0 (compatible; MetaTagPreviewer/1.0; +https://toolbox.vercel.app)",
           Accept: "text/html,application/xhtml+xml,application/xml;q=0.9,*/*;q=0.8",
           "Accept-Language": "en-US,en;q=0.9,ko;q=0.8",
+          "Accept-Encoding": "gzip, deflate, br",
         },
-        redirect: "follow",
-      });
+        controller.signal
+      );
 
-      clearTimeout(timeoutId);
-
-      if (!response.ok) {
+      if (response.status < 200 || response.status >= 300) {
+        response.discard();
         return NextResponse.json<FetchMetaResponse>(
           { success: false, error: `Failed to fetch URL: ${response.status}` },
           { status: 400 }
         );
       }
 
-      const contentType = response.headers.get("content-type") || "";
+      const { contentType } = response;
       if (!contentType.includes("text/html") && !contentType.includes("application/xhtml+xml")) {
+        response.discard();
         return NextResponse.json<FetchMetaResponse>(
           { success: false, error: "URL does not return HTML content" },
           { status: 400 }
@@ -201,10 +203,15 @@ export async function POST(request: NextRequest) {
         data: metaTags,
       });
     } catch (fetchError) {
-      clearTimeout(timeoutId);
+      if (fetchError instanceof BlockedUrlError) {
+        return NextResponse.json<FetchMetaResponse>(
+          { success: false, error: fetchError.message },
+          { status: 400 }
+        );
+      }
 
       if (fetchError instanceof Error) {
-        if (fetchError.name === "AbortError") {
+        if (controller.signal.aborted) {
           return NextResponse.json<FetchMetaResponse>(
             { success: false, error: "Request timed out" },
             { status: 408 }
@@ -216,6 +223,8 @@ export async function POST(request: NextRequest) {
         { success: false, error: "Failed to fetch URL" },
         { status: 500 }
       );
+    } finally {
+      clearTimeout(timeoutId);
     }
   } catch (error) {
     console.error("Meta fetch error:", error);
